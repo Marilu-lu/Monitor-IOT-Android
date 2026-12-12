@@ -1,6 +1,6 @@
 # Monitor IoT
 
-Aplicación Android del proyecto de monitoreo ambiental. El teléfono conecta por Bluetooth clásico con dos nodos Arduino: uno transmite temperatura y humedad y el otro recibe instrucciones para actualizar la pantalla LCD y controlar el LED de alarma.
+Aplicación Android del proyecto de monitoreo ambiental. El teléfono Android conecta por Bluetooth clásico con dos nodos Arduino: uno transmite temperatura y humedad y el otro recibe instrucciones para actualizar la pantalla LCD y controlar el LED de alarma.
 
 ## Funciones
 
