@@ -33,3 +33,15 @@ La APK de depuración se genera en `app/build/outputs/apk/debug/`. Los APK, las 
 El nodo sensor transmite mensajes con la forma `SENS|temperatura|humedad|OK`. La aplicación envía órdenes al actuador con una cabecera `ACT` y recibe confirmaciones `ACK`. La conexión Bluetooth utiliza los módulos HC-05 emparejados con el teléfono.
 
 Las credenciales y las lecturas se almacenan localmente en el teléfono. El historial conserva los datos ya recibidos aunque no haya conexión a Internet; el prototipo no sincroniza esos registros con un servidor.
+
+## Verificación después de los cambios
+
+Desde PowerShell, en la raíz del repositorio:
+
+```powershell
+.\gradlew.bat assembleDebug lintDebug testDebugUnitTest
+```
+
+Probar en Android 7 (API 24/25) y en una versión reciente: crear cuenta, iniciar/cerrar sesión, cambiar tema y umbral (incluido 28 °C), abrir/cerrar el teclado y consultar/limpiar el historial. Con los dos HC-05 emparejados, comprobar conexión individual y conjunta, lecturas SENS, órdenes ACT, confirmaciones ACK y desconexión/reconexión. El protocolo y las terminaciones MAC del prototipo se mantienen.
+
+No se debe publicar una APK hasta completar estas comprobaciones.

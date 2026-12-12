@@ -21,3 +21,7 @@ local.properties
 gradle-user-home/
 .gradle-home/
 .kotlin/
+.env
+.env.*
+!.env.example
+key.properties

@@ -1,0 +1,5 @@
+<resources>
+    <style name="Theme.MonitorIoT" parent="Base.Theme.MonitorIoT">
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>

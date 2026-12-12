@@ -2,8 +2,6 @@ package com.example.monitoriot
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
 import android.content.Context
@@ -15,9 +13,14 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.webkit.WebResourceRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.edit
+import androidx.core.graphics.toColorInt
+import androidx.core.view.WindowCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -27,14 +30,17 @@ import java.security.SecureRandom
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
-import javax.crypto.SecretKeyFactory
-import javax.crypto.spec.PBEKeySpec
 
 class MainActivity : AppCompatActivity() {
     private lateinit var web: WebView
     private val sppUuid = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     // Serial RFCOMM handshakes: avoid starting both HC-05 connections at once.
     private val connectionExecutor = Executors.newSingleThreadExecutor()
+    private val writeExecutor = Executors.newSingleThreadExecutor()
+    private val connectionLock = Any()
+    private val generations = mutableMapOf("sensor" to 0L, "actuator" to 0L)
+    @Volatile private var destroyed = false
+    @Volatile private var authenticated = false
     @Volatile private var sensorSocket: BluetoothSocket? = null
     @Volatile private var actuatorSocket: BluetoothSocket? = null
     @Volatile private var sensorPending: BluetoothSocket? = null
@@ -46,7 +52,7 @@ class MainActivity : AppCompatActivity() {
     private var permissionAction: (() -> Unit)? = null
     private val permissionRequest = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         val next = permissionAction; permissionAction = null
-        if (ok) next?.invoke() else status("Android no concedió permiso para conectar por Bluetooth.")
+        if (ok) { if (authenticated && !destroyed) next?.invoke() } else status("Android no concedió permiso para conectar por Bluetooth.")
     }
     private val prefs by lazy { getSharedPreferences("monitor_iot_local", MODE_PRIVATE) }
     private val db by lazy { ReadingDb(this) }
@@ -58,10 +64,24 @@ class MainActivity : AppCompatActivity() {
         web = findViewById(R.id.webView)
         web.settings.javaScriptEnabled = true
         web.settings.domStorageEnabled = true
-        web.settings.allowFileAccess = true // Necesario para cargar el HTML empaquetado en assets.
+        // android_asset sigue disponible aunque se bloquee el acceso general a archivos.
+        web.settings.allowFileAccess = false
+        web.settings.blockNetworkLoads = true
         web.settings.allowContentAccess = false
         web.webChromeClient = WebChromeClient()
-        web.webViewClient = WebViewClient()
+        web.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                request.url.toString() != LOCAL_PAGE
+        }
+        val root = findViewById<android.view.View>(R.id.root)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val padding = insets.getInsets(WindowInsetsCompat.Type.systemBars() or
+                WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
+            view.setPadding(padding.left, padding.top, padding.right, padding.bottom)
+            insets
+        }
+        ViewCompat.requestApplyInsets(root)
         web.addJavascriptInterface(Bridge(), "Android")
         web.setBackgroundColor(Color.TRANSPARENT)
         db.migrateLocalAccount(
@@ -71,63 +91,81 @@ class MainActivity : AppCompatActivity() {
         )
         if (db.hasAccount()) prefs.edit { remove("user"); remove("salt"); remove("hash") }
         val savedThreshold = prefs.getString("threshold", null)
-        if (savedThreshold == null || savedThreshold == "28.0" || (savedThreshold.toDoubleOrNull() ?: 22.0) !in 15.0..35.0) {
+        if (savedThreshold?.toDoubleOrNull()?.let { it in 15.0..35.0 } != true) {
             prefs.edit { putString("threshold", "22.0") }
         }
-        web.loadUrl("file:///android_asset/index.html")
+        web.loadUrl(LOCAL_PAGE)
         applyTheme(prefs.getString("theme", "system") ?: "system")
     }
 
     private fun needBt(action: () -> Unit) {
         if (Build.VERSION.SDK_INT < 31 || checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) action()
-        else { permissionAction = action; permissionRequest.launch(Manifest.permission.BLUETOOTH_CONNECT) }
+        else {
+            val previous = permissionAction
+            permissionAction = { previous?.invoke(); action() }
+            if (previous == null) permissionRequest.launch(Manifest.permission.BLUETOOTH_CONNECT)
+        }
     }
 
-    private fun connect(role: String) = needBt {
-        connectionExecutor.execute { connectAuthorized(role) }
-    }
+    private fun connect(role: String) = needBt { enqueueConnections(listOf(role)) }
 
-    private fun connectBoth() = needBt {
-        connectionExecutor.execute {
-            connectAuthorized("sensor")
-            connectAuthorized("actuator")
-            status("Intentos de conexión al emisor y al receptor finalizados.")
+    private fun connectBoth() = needBt { enqueueConnections(listOf("sensor", "actuator")) }
+
+    private fun enqueueConnections(roles: List<String>) {
+        synchronized(connectionLock) {
+            if (destroyed || !authenticated) return
+            for (role in roles) {
+                if (socket(role)?.isConnected == true || connecting(role)) continue
+                val generation = generations.getValue(role)
+                setConnecting(role, true)
+                link(role, "connecting", "Conectando…")
+                connectionExecutor.execute { connectAuthorized(role, generation) }
+            }
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun connectAuthorized(role: String) {
-        val adapter = getSystemService(BluetoothManager::class.java)?.adapter
-        if (adapter == null) { link(role, "error", "Este teléfono no tiene Bluetooth."); return }
-        val suffix = if (role == "sensor") EMITTER_SUFFIX else RECEIVER_SUFFIX
-        val device: BluetoothDevice? = try { adapter.bondedDevices.firstOrNull { it.address.endsWith(suffix, true) } }
-        catch (_: SecurityException) { null }
-        if (device == null) { link(role, "error", "No aparece emparejado el HC-05 ${if (role == "sensor") "emisor" else "receptor"} (${suffix})."); return }
-        if (socket(role)?.isConnected == true) { link(role, "connected", "Conectado"); return }
-        if (connecting(role)) return
-        setConnecting(role, true); link(role, "connecting", "Conectando…")
+    private fun connectAuthorized(role: String, generation: Long) {
+        fun current() = !destroyed && authenticated && generations.getValue(role) == generation
         var candidate: BluetoothSocket? = null
         try {
-            candidate = device.createRfcommSocketToServiceRecord(sppUuid)
-            setPending(role, candidate)
-            candidate.connect()
-            setPending(role, null)
-            val connectedSocket = candidate ?: throw IllegalStateException("No se creó el socket Bluetooth")
-            setSocket(role, connectedSocket)
-            setConnecting(role, false)
-            link(role, "connected", "Conectado")
-            if (role == "actuator") {
-                val t = lastTemperature; val h = lastHumidity
-                if (t != null && h != null) {
-                    val threshold = prefs.getString("threshold", "22.0")?.toDoubleOrNull() ?: 22.0
-                    sendActuatorReading(t, h, t >= threshold)
-                }
+            synchronized(connectionLock) { if (!current()) return }
+            val adapter = getSystemService(BluetoothManager::class.java)?.adapter
+                ?: error("Este teléfono no tiene Bluetooth.")
+            check(adapter.isEnabled) { "Activa Bluetooth en el teléfono." }
+            val suffix = if (role == "sensor") EMITTER_SUFFIX else RECEIVER_SUFFIX
+            val matches = adapter.bondedDevices.filter { it.address.endsWith(suffix, true) }
+            check(matches.size == 1) { "Verifica que exista un único HC-05 emparejado con terminación $suffix." }
+            val newSocket = matches.single().createRfcommSocketToServiceRecord(sppUuid)
+            candidate = newSocket
+            synchronized(connectionLock) {
+                if (!current()) { newSocket.close(); return }
+                setPending(role, newSocket)
             }
-            Thread { readLoop(connectedSocket, role) }.start()
+            newSocket.connect()
+            synchronized(connectionLock) {
+                if (!current()) { newSocket.close(); return }
+                setPending(role, null)
+                setSocket(role, newSocket)
+                setConnecting(role, false)
+                link(role, "connected", "Conectado")
+                if (role == "actuator") {
+                    val t = lastTemperature; val h = lastHumidity
+                    if (t != null && h != null) {
+                        val threshold = prefs.getString("threshold", "22.0")?.toDoubleOrNull() ?: 22.0
+                        sendActuatorReading(t, h, t >= threshold)
+                    }
+                }
+                Thread { readLoop(newSocket, role) }.start()
+            }
         } catch (e: Exception) {
             try { candidate?.close() } catch (_: Exception) { }
-            setPending(role, null); setConnecting(role, false)
-            link(role, "error", "No se pudo conectar: ${e.message ?: "revisa alimentación y enlace"}")
+            synchronized(connectionLock) {
+                if (current()) {
+                    setPending(role, null); setConnecting(role, false)
+                    link(role, "error", "No se pudo conectar: ${e.message ?: "revisa alimentación y enlace"}")
+                }
+            }
         }
     }
 
@@ -136,57 +174,81 @@ class MainActivity : AppCompatActivity() {
             BufferedReader(InputStreamReader(sock.inputStream, Charsets.UTF_8)).use { reader ->
                 while (sock.isConnected) {
                     val line = reader.readLine() ?: break
-                    if (role == "sensor" && line.trimStart().startsWith("SENS|")) {
-                        val reading = IoTProtocol.parseSensorFrame(line)
-                        if (reading != null) try {
-                            val t = reading.temperature; val h = reading.humidity
-                            lastTemperature = t; lastHumidity = h
-                            val threshold = prefs.getString("threshold", "22.0")?.toDoubleOrNull() ?: 22.0
-                            val state = if (t >= threshold) "ALERTA" else "OK"
-                            db.add(t, h, state)
-                            reading(t, h, state)
-                            sendActuatorReading(t, h, state == "ALERTA")
-                        } catch (_: Exception) { status("Llegó una lectura con formato no válido.") }
-                    } else if (role == "actuator" && line.trimStart().startsWith("ACK|")) {
-                        val active = IoTProtocol.parseAlarmAck(line)
-                        if (active != null) ack(active)
-                        else status("Llegó una confirmación de alarma con formato no válido.")
-                    } else status("${if (role == "sensor") "Emisor" else "Receptor"}: $line")
+                    synchronized(connectionLock) {
+                        if (destroyed || !authenticated || socket(role) !== sock) return
+                        if (role == "sensor" && line.trimStart().startsWith("SENS|")) {
+                            val reading = IoTProtocol.parseSensorFrame(line)
+                            if (reading != null) try {
+                                val t = reading.temperature; val h = reading.humidity
+                                lastTemperature = t; lastHumidity = h
+                                val threshold = prefs.getString("threshold", "22.0")?.toDoubleOrNull() ?: 22.0
+                                val state = if (t >= threshold) "ALERTA" else "OK"
+                                db.add(t, h, state)
+                                reading(t, h, state)
+                                sendActuatorReading(t, h, state == "ALERTA")
+                            } catch (_: Exception) { status("No se pudo procesar o guardar la lectura.") }
+                            else status("Llegó una lectura con formato no válido.")
+                        } else if (role == "actuator" && line.trimStart().startsWith("ACK|")) {
+                            val active = IoTProtocol.parseAlarmAck(line)
+                            if (active != null) ack(active)
+                            else status("Llegó una confirmación de alarma con formato no válido.")
+                        } else status("${if (role == "sensor") "Emisor" else "Receptor"}: $line")
+                    }
                 }
             }
         } catch (_: Exception) { }
         finally {
             try { sock.close() } catch (_: Exception) { }
-            if (socket(role) === sock) setSocket(role, null)
-            if (role == "sensor") {
-                lastTemperature = null; lastHumidity = null
-                send("actuator", "LCD_CLEAR")
-                js("window.Monitor&&Monitor.clearReading()")
+            synchronized(connectionLock) {
+                // Un lector anterior no debe borrar una conexión recién establecida.
+                if (socket(role) === sock) {
+                    setSocket(role, null)
+                    if (role == "sensor") clearSensorReading()
+                    link(role, "disconnected", "Desconectado")
+                }
             }
-            link(role, "disconnected", "Desconectado")
         }
     }
 
     private fun send(role: String, value: String, report: Boolean = true) {
-        val sock = socket(role)
-        if (sock == null || !sock.isConnected) { if (report) status("Conecta el ${if (role == "sensor") "emisor" else "receptor"} antes de enviar."); return }
-        Thread {
-            try { sock.outputStream.write((value.trim() + "\r\n").toByteArray(Charsets.UTF_8)); sock.outputStream.flush(); if (report) status("Orden enviada.") }
-            catch (e: Exception) { if (report) status("No se pudo enviar: ${e.message ?: "error Bluetooth"}") }
-        }.start()
+        synchronized(connectionLock) {
+            if (destroyed) return
+            val sock = socket(role)
+            if (sock == null || !sock.isConnected) {
+                if (report) status("Conecta el ${if (role == "sensor") "emisor" else "receptor"} antes de enviar.")
+                return
+            }
+            // Un único escritor conserva el orden y evita mezclar tramas RFCOMM.
+            writeExecutor.execute {
+                if (socket(role) !== sock || destroyed) return@execute
+                try {
+                    sock.outputStream.write((value.trim() + "\r\n").toByteArray(Charsets.UTF_8))
+                    sock.outputStream.flush()
+                    if (report) status("Orden enviada.")
+                } catch (e: Exception) {
+                    if (report) status("No se pudo enviar: ${e.message ?: "error Bluetooth"}")
+                }
+            }
+        }
+    }
+
+    private fun clearSensorReading() {
+        lastTemperature = null; lastHumidity = null
+        send("actuator", "LCD_CLEAR", report = false)
+        js("window.Monitor&&Monitor.clearReading()")
     }
 
     private fun disconnect(role: String) {
-        if (role == "sensor") {
-            send("actuator", "LCD_CLEAR")
-            lastTemperature = null; lastHumidity = null
-            js("window.Monitor&&Monitor.clearReading()")
+        synchronized(connectionLock) {
+            generations[role] = generations.getValue(role) + 1
+            if (role == "sensor") clearSensorReading()
+            setConnecting(role, false)
+            val active = socket(role); val inProgress = pending(role)
+            setSocket(role, null); setPending(role, null)
+            try { active?.close() } catch (_: Exception) { }
+            try { inProgress?.close() } catch (_: Exception) { }
+            link(role, "disconnected", "Desconectado")
         }
-        setConnecting(role, false)
-        try { socket(role)?.close() } catch (_: Exception) { }
-        try { pending(role)?.close() } catch (_: Exception) { }
-        setSocket(role, null); setPending(role, null)
-        link(role, "disconnected", "Desconectado")
     }
 
     private fun socket(r: String) = if (r == "sensor") sensorSocket else actuatorSocket
@@ -196,7 +258,7 @@ class MainActivity : AppCompatActivity() {
     private fun connecting(r: String) = if (r == "sensor") sensorConnecting else actuatorConnecting
     private fun setConnecting(r: String, v: Boolean) { if (r == "sensor") sensorConnecting = v else actuatorConnecting = v }
 
-    private fun js(script: String) { runOnUiThread { if (::web.isInitialized) web.evaluateJavascript(script, null) } }
+    private fun js(script: String) { runOnUiThread { if (!destroyed && ::web.isInitialized) web.evaluateJavascript(script, null) } }
     private fun status(msg: String) = js("window.Monitor&&Monitor.status(${JSONObject.quote(msg)})")
     private fun link(role: String, state: String, message: String) = js("window.Monitor&&Monitor.link(${JSONObject.quote(role)},${JSONObject.quote(state)},${JSONObject.quote(message)})")
     private fun reading(t: Double, h: Double, state: String) = js("window.Monitor&&Monitor.reading($t,$h,${JSONObject.quote(state)})")
@@ -208,58 +270,93 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyThreshold(value: Double) {
-        val t = lastTemperature ?: return
-        val h = lastHumidity ?: return
-        val active = t >= value
-        db.updateLatestStatus(active)
-        reading(t, h, if (active) "ALERTA" else "OK")
-        sendActuatorReading(t, h, active)
+        synchronized(connectionLock) {
+            val t = lastTemperature ?: return
+            val h = lastHumidity ?: return
+            val active = t >= value
+            db.updateLatestStatus(active)
+            reading(t, h, if (active) "ALERTA" else "OK")
+            sendActuatorReading(t, h, active)
+        }
     }
 
     private fun applyTheme(value: String) {
-        val dark = when (value) { "dark" -> true; "light" -> false; else -> (resources.configuration.uiMode and 0x30) == 0x20 }
-        window.statusBarColor = Color.parseColor(if (dark) "#171e2a" else "#ffffff")
-        window.navigationBarColor = Color.parseColor(if (dark) "#171e2a" else "#ffffff")
-        if (Build.VERSION.SDK_INT >= 23) window.decorView.systemUiVisibility = if (dark) 0 else android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        val dark = when (value) {
+            "dark" -> true
+            "light" -> false
+            else -> (resources.configuration.uiMode and 0x30) == 0x20
+        }
+        val barColor = (if (dark) "#171e2a" else "#ffffff").toColorInt()
+        findViewById<android.view.View>(R.id.root).setBackgroundColor(barColor)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = if (Build.VERSION.SDK_INT >= 26) Color.TRANSPARENT else "#171e2a".toColorInt()
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.isAppearanceLightStatusBars = !dark
+        controller.isAppearanceLightNavigationBars = !dark
         js("window.Monitor&&Monitor.setTheme(${JSONObject.quote(value)})")
     }
 
-    private fun hash(password: String, salt: ByteArray): String {
-        val spec = PBEKeySpec(password.toCharArray(), salt, 120_000, 256)
-        val bytes = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
-        spec.clearPassword(); return bytes.joinToString("") { "%02x".format(it) }
-    }
+    private fun hash(password: String, salt: ByteArray): String = PasswordHash.derive(password, salt)
 
     inner class Bridge {
-        @JavascriptInterface fun configured(): Boolean = db.hasAccount()
+        @JavascriptInterface fun configured(): Boolean = synchronized(connectionLock) { !destroyed && db.hasAccount() }
         @JavascriptInterface fun createAccount(user: String, password: String): Boolean {
             if (user.trim().length < 2 || password.length < 6) return false
             val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
             val encodedSalt = android.util.Base64.encodeToString(salt, android.util.Base64.NO_WRAP)
-            return db.createAccount(user.trim(), encodedSalt, hash(password, salt))
+            return try {
+                val derived = hash(password, salt)
+                synchronized(connectionLock) { !destroyed && db.createAccount(user.trim(), encodedSalt, derived) }
+            }
+            catch (_: java.security.GeneralSecurityException) { false }
         }
         @JavascriptInterface fun login(user: String, password: String): Boolean {
-            val account = db.account(user.trim()) ?: return false
+            authenticated = false
+            val account = synchronized(connectionLock) { if (destroyed) null else db.account(user.trim()) } ?: return false
             val savedUser = account.first
             val salt = try { android.util.Base64.decode(account.second, android.util.Base64.NO_WRAP) } catch (_: Exception) { return false }
-            return user.trim().equals(savedUser, true) && MessageDigest.isEqual(hash(password, salt).toByteArray(), account.third.toByteArray())
+            authenticated = try {
+                user.trim().equals(savedUser, true) && MessageDigest.isEqual(hash(password, salt).toByteArray(), account.third.toByteArray())
+            } catch (_: java.security.GeneralSecurityException) { false }
+            return authenticated
         }
         @JavascriptInterface fun getTheme() = prefs.getString("theme", "system") ?: "system"
-        @JavascriptInterface fun setTheme(value: String) { prefs.edit { putString("theme", value) }; applyTheme(value) }
-        @JavascriptInterface fun connect(role: String) { this@MainActivity.connect(if (role == "sensor") "sensor" else "actuator") }
-        @JavascriptInterface fun connectBoth() { this@MainActivity.connectBoth() }
-        @JavascriptInterface fun disconnect(role: String) { this@MainActivity.disconnect(if (role == "sensor") "sensor" else "actuator") }
-        @JavascriptInterface fun disconnectBoth() { disconnect("sensor"); disconnect("actuator") }
-        @JavascriptInterface fun requestSensor() { send("sensor", "GET_SENS") }
-        @JavascriptInterface fun syncActuator() {
-            val t = lastTemperature; val h = lastHumidity
-            if (t == null || h == null) { status("Primero conecta el sensor y espera una lectura."); return }
-            val threshold = prefs.getString("threshold", "22.0")?.toDoubleOrNull() ?: 22.0
-            sendActuatorReading(t, h, t >= threshold)
+        @JavascriptInterface fun setTheme(value: String) {
+            if (value !in listOf("system", "light", "dark")) return
+            runOnUiThread { if (!destroyed) { prefs.edit { putString("theme", value) }; applyTheme(value) } }
         }
-        @JavascriptInterface fun history(): String = db.list().toString()
-        @JavascriptInterface fun clearHistory() { db.clear() }
+        @JavascriptInterface fun connect(role: String) {
+            if (role !in listOf("sensor", "actuator")) return
+            runOnUiThread { if (authenticated && !destroyed) this@MainActivity.connect(role) }
+        }
+        @JavascriptInterface fun connectBoth() {
+            runOnUiThread { if (authenticated && !destroyed) this@MainActivity.connectBoth() }
+        }
+        @JavascriptInterface fun disconnect(role: String) {
+            if (authenticated && role in listOf("sensor", "actuator")) this@MainActivity.disconnect(role)
+        }
+        @JavascriptInterface fun disconnectBoth() {
+            authenticated = false
+            runOnUiThread {
+                permissionAction = null
+                this@MainActivity.disconnect("sensor")
+                this@MainActivity.disconnect("actuator")
+            }
+        }
+        @JavascriptInterface fun requestSensor() { if (authenticated) send("sensor", "GET_SENS") }
+        @JavascriptInterface fun syncActuator() {
+            if (!authenticated) return
+            synchronized(connectionLock) {
+                val t = lastTemperature; val h = lastHumidity
+                if (t == null || h == null) { status("Primero conecta el sensor y espera una lectura."); return }
+                val threshold = prefs.getString("threshold", "22.0")?.toDoubleOrNull() ?: 22.0
+                sendActuatorReading(t, h, t >= threshold)
+            }
+        }
+        @JavascriptInterface fun history(): String = synchronized(connectionLock) { if (authenticated && !destroyed) db.list().toString() else "[]" }
+        @JavascriptInterface fun clearHistory() { synchronized(connectionLock) { if (authenticated && !destroyed) db.clear() } }
         @JavascriptInterface fun saveThreshold(value: String) {
+            if (!authenticated) return
             val parsed = value.toDoubleOrNull() ?: return
             if (parsed !in 15.0..35.0) return
             prefs.edit { putString("threshold", parsed.toString()) }
@@ -307,16 +404,35 @@ class MainActivity : AppCompatActivity() {
             writableDatabase.execSQL("INSERT INTO readings(timestamp,temperature,humidity,status) VALUES(?,?,?,?)", arrayOf(System.currentTimeMillis(), t, h, state))
         }
         fun updateLatestStatus(alert: Boolean) {
-            writableDatabase.execSQL("UPDATE readings SET status=? WHERE id=(SELECT id FROM readings ORDER BY timestamp DESC LIMIT 1)", arrayOf(if (alert) "ALERTA" else "OK"))
+            writableDatabase.execSQL("UPDATE readings SET status=? WHERE id=(SELECT id FROM readings ORDER BY timestamp DESC, id DESC LIMIT 1)", arrayOf(if (alert) "ALERTA" else "OK"))
         }
         fun list(): JSONArray {
-            val result = JSONArray(); readableDatabase.rawQuery("SELECT timestamp,temperature,humidity,status FROM readings ORDER BY timestamp DESC", null).use { c ->
+            val result = JSONArray(); readableDatabase.rawQuery("SELECT timestamp,temperature,humidity,status FROM readings ORDER BY timestamp DESC, id DESC", null).use { c ->
                 while (c.moveToNext()) result.put(JSONObject().put("timestamp", c.getLong(0)).put("temperature", c.getDouble(1)).put("humidity", c.getDouble(2)).put("status", c.getString(3)))
             }; return result
         }
         fun clear() { writableDatabase.delete("readings", null, null) }
     }
 
-    override fun onDestroy() { disconnect("sensor"); disconnect("actuator"); connectionExecutor.shutdownNow(); db.close(); super.onDestroy() }
-    companion object { private const val EMITTER_SUFFIX = ":26:E2"; private const val RECEIVER_SUFFIX = ":26:39" }
+    override fun onDestroy() {
+        synchronized(connectionLock) {
+            destroyed = true
+            authenticated = false
+            permissionAction = null
+            disconnect("sensor"); disconnect("actuator")
+            connectionExecutor.shutdownNow(); writeExecutor.shutdownNow()
+            db.close()
+        }
+        if (::web.isInitialized) {
+            web.removeJavascriptInterface("Android")
+            (web.parent as? android.view.ViewGroup)?.removeView(web)
+            web.destroy()
+        }
+        super.onDestroy()
+    }
+    companion object {
+        private const val LOCAL_PAGE = "file:///android_asset/index.html"
+        private const val EMITTER_SUFFIX = ":26:E2"
+        private const val RECEIVER_SUFFIX = ":26:39"
+    }
 }
