@@ -9,6 +9,8 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebView
@@ -21,6 +23,12 @@ import androidx.core.graphics.toColorInt
 import androidx.core.view.WindowCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -29,6 +37,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
@@ -39,6 +48,10 @@ class MainActivity : AppCompatActivity() {
     private val writeExecutor = Executors.newSingleThreadExecutor()
     private val connectionLock = Any()
     private val generations = mutableMapOf("sensor" to 0L, "actuator" to 0L)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val reconnectEnabled = mutableMapOf("sensor" to false, "actuator" to false)
+    private val reconnectAttempts = mutableMapOf("sensor" to 0, "actuator" to 0)
+    private val reconnectCallbacks = mutableMapOf<String, Runnable>()
     @Volatile private var destroyed = false
     @Volatile private var authenticated = false
     @Volatile private var sensorSocket: BluetoothSocket? = null
@@ -107,9 +120,57 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun connect(role: String) = needBt { enqueueConnections(listOf(role)) }
+    private fun connect(role: String) = needBt {
+        synchronized(connectionLock) { enableReconnectLocked(role) }
+        enqueueConnections(listOf(role))
+    }
 
-    private fun connectBoth() = needBt { enqueueConnections(listOf("sensor", "actuator")) }
+    private fun connectBoth() = needBt {
+        synchronized(connectionLock) {
+            enableReconnectLocked("sensor")
+            enableReconnectLocked("actuator")
+        }
+        enqueueConnections(listOf("sensor", "actuator"))
+    }
+
+    private fun enableReconnectLocked(role: String) {
+        reconnectEnabled[role] = true
+        reconnectAttempts[role] = 0
+        reconnectCallbacks.remove(role)?.let(mainHandler::removeCallbacks)
+    }
+
+    private fun clearReconnectLocked(role: String) {
+        reconnectAttempts[role] = 0
+        reconnectCallbacks.remove(role)?.let(mainHandler::removeCallbacks)
+    }
+
+    private fun disableReconnectLocked(role: String) {
+        reconnectEnabled[role] = false
+        reconnectAttempts[role] = 0
+        reconnectCallbacks.remove(role)?.let(mainHandler::removeCallbacks)
+    }
+
+    private fun scheduleReconnect(role: String, generation: Long) {
+        synchronized(connectionLock) {
+            if (destroyed || !authenticated || reconnectEnabled[role] != true ||
+                generations[role] != generation || reconnectCallbacks.containsKey(role) ||
+                connecting(role) || socket(role)?.isConnected == true) return
+            val attempt = reconnectAttempts[role] ?: 0
+            reconnectAttempts[role] = attempt + 1
+            val delay = ReconnectPolicy.delayForAttempt(attempt)
+            val callback = Runnable {
+                val shouldRetry = synchronized(connectionLock) {
+                    reconnectCallbacks.remove(role)
+                    !destroyed && authenticated && reconnectEnabled[role] == true &&
+                        generations[role] == generation && !connecting(role) && socket(role)?.isConnected != true
+                }
+                if (shouldRetry) enqueueConnections(listOf(role))
+            }
+            reconnectCallbacks[role] = callback
+            link(role, "connecting", "Enlace perdido. Reintento automático en ${delay / 1000} s.")
+            mainHandler.postDelayed(callback, delay)
+        }
+    }
 
     private fun enqueueConnections(roles: List<String>) {
         synchronized(connectionLock) {
@@ -148,6 +209,7 @@ class MainActivity : AppCompatActivity() {
                 setPending(role, null)
                 setSocket(role, newSocket)
                 setConnecting(role, false)
+                clearReconnectLocked(role)
                 link(role, "connected", "Conectado")
                 if (role == "actuator") {
                     val t = lastTemperature; val h = lastHumidity
@@ -156,20 +218,23 @@ class MainActivity : AppCompatActivity() {
                         sendActuatorReading(t, h, t >= threshold)
                     }
                 }
-                Thread { readLoop(newSocket, role) }.start()
+                Thread { readLoop(newSocket, role, generation) }.start()
             }
         } catch (e: Exception) {
             try { candidate?.close() } catch (_: Exception) { }
+            var retry = false
             synchronized(connectionLock) {
                 if (current()) {
                     setPending(role, null); setConnecting(role, false)
                     link(role, "error", "No se pudo conectar: ${e.message ?: "revisa alimentación y enlace"}")
+                    retry = reconnectEnabled[role] == true
                 }
             }
+            if (retry) scheduleReconnect(role, generation)
         }
     }
 
-    private fun readLoop(sock: BluetoothSocket, role: String) {
+    private fun readLoop(sock: BluetoothSocket, role: String, generation: Long) {
         try {
             BufferedReader(InputStreamReader(sock.inputStream, Charsets.UTF_8)).use { reader ->
                 while (sock.isConnected) {
@@ -184,6 +249,7 @@ class MainActivity : AppCompatActivity() {
                                 val threshold = prefs.getString("threshold", "22.0")?.toDoubleOrNull() ?: 22.0
                                 val state = if (t >= threshold) "ALERTA" else "OK"
                                 db.add(t, h, state)
+                                enqueueFirebaseSync()
                                 reading(t, h, state)
                                 sendActuatorReading(t, h, state == "ALERTA")
                             } catch (_: Exception) { status("No se pudo procesar o guardar la lectura.") }
@@ -199,14 +265,17 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) { }
         finally {
             try { sock.close() } catch (_: Exception) { }
+            var retry = false
             synchronized(connectionLock) {
                 // Un lector anterior no debe borrar una conexión recién establecida.
                 if (socket(role) === sock) {
                     setSocket(role, null)
                     if (role == "sensor") clearSensorReading()
                     link(role, "disconnected", "Desconectado")
+                    retry = reconnectEnabled[role] == true && generations[role] == generation
                 }
             }
+            if (retry) scheduleReconnect(role, generation)
         }
     }
 
@@ -240,6 +309,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun disconnect(role: String) {
         synchronized(connectionLock) {
+            disableReconnectLocked(role)
             generations[role] = generations.getValue(role) + 1
             if (role == "sensor") clearSensorReading()
             setConnecting(role, false)
@@ -269,12 +339,28 @@ class MainActivity : AppCompatActivity() {
         if (actuatorSocket?.isConnected == true) send("actuator", "ACT|LCD:$row|ALM:${if (active) 1 else 0}", report = false)
     }
 
+    private fun enqueueFirebaseSync() {
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+        val request = OneTimeWorkRequestBuilder<FirebaseSyncWorker>()
+            .setConstraints(constraints)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .build()
+        WorkManager.getInstance(applicationContext).enqueueUniqueWork(
+            FIREBASE_SYNC_WORK,
+            ExistingWorkPolicy.KEEP,
+            request
+        )
+    }
+
     private fun applyThreshold(value: Double) {
         synchronized(connectionLock) {
             val t = lastTemperature ?: return
             val h = lastHumidity ?: return
             val active = t >= value
             db.updateLatestStatus(active)
+            enqueueFirebaseSync()
             reading(t, h, if (active) "ALERTA" else "OK")
             sendActuatorReading(t, h, active)
         }
@@ -354,6 +440,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
         @JavascriptInterface fun history(): String = synchronized(connectionLock) { if (authenticated && !destroyed) db.list().toString() else "[]" }
+        @JavascriptInterface fun pendingSyncCount(): Int = synchronized(connectionLock) { if (authenticated && !destroyed) db.pendingSyncCount() else 0 }
+        @JavascriptInterface fun firebaseConfigured(): Boolean = com.google.firebase.FirebaseApp.getApps(this@MainActivity).isNotEmpty()
         @JavascriptInterface fun clearHistory() { synchronized(connectionLock) { if (authenticated && !destroyed) db.clear() } }
         @JavascriptInterface fun saveThreshold(value: String) {
             if (!authenticated) return
@@ -365,9 +453,9 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface fun threshold(): String = prefs.getString("threshold", "22.0") ?: "22.0"
     }
 
-    private class ReadingDb(context: Context) : android.database.sqlite.SQLiteOpenHelper(context, "monitor_iot.db", null, 3) {
+    internal class ReadingDb(context: Context) : android.database.sqlite.SQLiteOpenHelper(context, "monitor_iot.db", null, 4) {
         override fun onCreate(db: android.database.sqlite.SQLiteDatabase) {
-            db.execSQL("CREATE TABLE readings(id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER NOT NULL, temperature REAL NOT NULL, humidity REAL NOT NULL, status TEXT NOT NULL)")
+            db.execSQL("CREATE TABLE readings(id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER NOT NULL, temperature REAL NOT NULL, humidity REAL NOT NULL, status TEXT NOT NULL, sync_id TEXT NOT NULL UNIQUE, sync_state TEXT NOT NULL DEFAULT 'PENDING')")
             createAccountsTable(db)
         }
         override fun onUpgrade(db: android.database.sqlite.SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -376,6 +464,16 @@ class MainActivity : AppCompatActivity() {
                 createAccountsTable(db)
                 db.execSQL("CREATE TABLE IF NOT EXISTS local_accounts(username TEXT PRIMARY KEY COLLATE NOCASE, salt TEXT NOT NULL, password_hash TEXT NOT NULL)")
                 db.execSQL("INSERT OR IGNORE INTO local_accounts(username,salt,password_hash) SELECT username,salt,password_hash FROM local_account WHERE id=1")
+            }
+            if (oldVersion < 4) {
+                db.execSQL("ALTER TABLE readings ADD COLUMN sync_id TEXT")
+                db.execSQL("ALTER TABLE readings ADD COLUMN sync_state TEXT NOT NULL DEFAULT 'SYNCED'")
+                db.rawQuery("SELECT id FROM readings WHERE sync_id IS NULL", null).use { c ->
+                    while (c.moveToNext()) {
+                        db.execSQL("UPDATE readings SET sync_id=? WHERE id=?", arrayOf(UUID.randomUUID().toString(), c.getLong(0)))
+                    }
+                }
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_readings_sync_id ON readings(sync_id)")
             }
         }
         private fun createAccountsTable(db: android.database.sqlite.SQLiteDatabase) {
@@ -401,11 +499,21 @@ class MainActivity : AppCompatActivity() {
             } catch (_: android.database.sqlite.SQLiteConstraintException) { false }
         }
         fun add(t: Double, h: Double, state: String) {
-            writableDatabase.execSQL("INSERT INTO readings(timestamp,temperature,humidity,status) VALUES(?,?,?,?)", arrayOf(System.currentTimeMillis(), t, h, state))
+            writableDatabase.execSQL("INSERT INTO readings(timestamp,temperature,humidity,status,sync_id,sync_state) VALUES(?,?,?,?,?,'PENDING')", arrayOf(System.currentTimeMillis(), t, h, state, UUID.randomUUID().toString()))
         }
         fun updateLatestStatus(alert: Boolean) {
-            writableDatabase.execSQL("UPDATE readings SET status=? WHERE id=(SELECT id FROM readings ORDER BY timestamp DESC, id DESC LIMIT 1)", arrayOf(if (alert) "ALERTA" else "OK"))
+            writableDatabase.execSQL("UPDATE readings SET status=?, sync_state='PENDING' WHERE id=(SELECT id FROM readings ORDER BY timestamp DESC, id DESC LIMIT 1)", arrayOf(if (alert) "ALERTA" else "OK"))
         }
+        data class PendingReading(val id: Long, val syncId: String, val timestamp: Long, val temperature: Double, val humidity: Double, val status: String)
+        fun pendingSync(limit: Int): List<PendingReading> {
+            val items = mutableListOf<PendingReading>()
+            readableDatabase.rawQuery("SELECT id,sync_id,timestamp,temperature,humidity,status FROM readings WHERE sync_state='PENDING' ORDER BY id ASC LIMIT ?", arrayOf(limit.toString())).use { c ->
+                while (c.moveToNext()) items += PendingReading(c.getLong(0), c.getString(1), c.getLong(2), c.getDouble(3), c.getDouble(4), c.getString(5))
+            }
+            return items
+        }
+        fun pendingSyncCount(): Int = readableDatabase.rawQuery("SELECT COUNT(*) FROM readings WHERE sync_state='PENDING'", null).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+        fun markSynced(id: Long) { writableDatabase.execSQL("UPDATE readings SET sync_state='SYNCED' WHERE id=?", arrayOf(id)) }
         fun list(): JSONArray {
             val result = JSONArray(); readableDatabase.rawQuery("SELECT timestamp,temperature,humidity,status FROM readings ORDER BY timestamp DESC, id DESC", null).use { c ->
                 while (c.moveToNext()) result.put(JSONObject().put("timestamp", c.getLong(0)).put("temperature", c.getDouble(1)).put("humidity", c.getDouble(2)).put("status", c.getString(3)))
@@ -434,5 +542,6 @@ class MainActivity : AppCompatActivity() {
         private const val LOCAL_PAGE = "file:///android_asset/index.html"
         private const val EMITTER_SUFFIX = ":26:E2"
         private const val RECEIVER_SUFFIX = ":26:39"
+        private const val FIREBASE_SYNC_WORK = "firebase-reading-sync"
     }
 }
