@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "410596146474",
+    "project_id": "monitor-iot-2d1b9",
+    "storage_bucket": "monitor-iot-2d1b9.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:410596146474:android:8233137c0320aaf6b17253",
+        "android_client_info": {
+          "package_name": "com.example.monitoriot"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "410596146474-t7mqhpkv8odlllqfcm3dh96fd8m0r8fi.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCdYbMX2pdF5I1QySGgHqEBLEhkM12R09o"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "410596146474-t7mqhpkv8odlllqfcm3dh96fd8m0r8fi.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
